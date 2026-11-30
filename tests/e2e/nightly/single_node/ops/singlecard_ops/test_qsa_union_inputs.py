@@ -5,7 +5,12 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.qwen4_exp.gbsa_union import build_qsa_union_inputs_from_compact
+from vllm_ascend.models.qwen4_exp.attention_dispatch import (
+    build_qsa_request_plan,
+    build_qsa_union_group_row_map,
+    prepare_qsa_union_batches,
+)
+from vllm_ascend.models.qwen4_exp.gbsa_union import _cann_union_inputs
 from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(
@@ -20,7 +25,7 @@ def test_qsa_union_inputs_meta_rejects_non_power_of_two_width():
     visible = torch.empty(8, device="meta", dtype=torch.int32)
     row_map = torch.empty((1, 8), device="meta", dtype=torch.int32)
     with pytest.raises(RuntimeError, match="positive power of two"):
-        build_qsa_union_inputs_from_compact(compact, visible, row_map)
+        torch.ops._C_ascend.qsa_union_inputs(compact, visible, row_map)
 
 
 def test_qsa_union_inputs_meta_reserves_tail_beyond_saturated_topk():
@@ -28,7 +33,7 @@ def test_qsa_union_inputs_meta_reserves_tail_beyond_saturated_topk():
     compact = torch.empty((8, 515), device="meta", dtype=torch.int32)
     visible = torch.empty(8, device="meta", dtype=torch.int32)
     row_map = torch.empty((1, 8), device="meta", dtype=torch.int32)
-    indices, counts, mask = build_qsa_union_inputs_from_compact(compact, visible, row_map)
+    indices, counts, mask = torch.ops._C_ascend.qsa_union_inputs(compact, visible, row_map)
     assert indices.shape == (1, 1, 4104)
     assert counts.shape == (1, 1)
     assert mask.shape == (1, 1, 4104 * 4)
@@ -146,3 +151,28 @@ def test_qsa_union_inputs_count_writeback(groups):
     for _ in range(32):
         _, counts, _ = torch.ops._C_ascend.qsa_union_inputs(compact, visible, row_map)
         torch.testing.assert_close(counts.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("irregular", [False, True])
+def test_cann_union_matches_native_packed_prefill(irregular):
+    enable_custom_op()
+    starts = (0, 9, 11)
+    kv = torch.tensor([2050, 2051], dtype=torch.int32, device="npu")
+    visible = torch.tensor([*range(2042, 2051), 2050, 2051], dtype=torch.int32, device="npu")
+    if irregular:
+        visible[1] = 7
+    compact = torch.full((11, 515), -1, dtype=torch.int32, device="npu")
+    compact[:, :512] = torch.arange(511, -1, -1, dtype=torch.int32, device="npu")
+    compact[0, 1] = -1
+    compact[1, 0] = compact[1, 1]
+    compact[:, -3:] = 42
+    plan = build_qsa_request_plan(torch.tensor(starts), 11, torch.tensor([True, True]))
+    prepared = prepare_qsa_union_batches(plan, visible, kv, torch.zeros((2, 17), dtype=torch.int32, device="npu"))
+    batch = prepared.prepared_union_batches[0]
+    assert (batch.group_row_map is not None) == irregular
+    row_map = torch.tensor(build_qsa_union_group_row_map(starts), dtype=torch.int32, device="npu")
+    ref_idx, ref_count, ref_mask = torch.ops._C_ascend.qsa_union_inputs(compact, visible, row_map)
+    idx, count, mask = _cann_union_inputs(compact, batch)
+    torch.testing.assert_close(count, ref_count, rtol=0, atol=0)
+    torch.testing.assert_close(idx, ref_idx[..., : idx.shape[-1]], rtol=0, atol=0)
+    torch.testing.assert_close(mask, ref_mask[..., : mask.shape[-1]], rtol=0, atol=0)
