@@ -427,8 +427,10 @@ def test_kv_cache_events_combines_child_events_and_workers(num_event_sources):
 class _FakeBlocks:
     def __init__(self) -> None:
         self.empty = object()
+        self.new_empty_calls = 0
 
     def new_empty(self):
+        self.new_empty_calls += 1
         return self.empty
 
 
@@ -457,7 +459,10 @@ def test_update_state_after_alloc_forwards_full_blocks_to_observer():
         blocks,
         16,
     )
-    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks.empty, 0)
+    # Upstream forwards the request's real blocks to every child connector and
+    # only the external token count differs (vllm-project/vllm#46865).
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert blocks.new_empty_calls == 0
 
 
 def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
@@ -476,6 +481,86 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
         blocks,
         0,
     )
+    assert blocks.new_empty_calls == 0
+
+
+def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen():
+    """A sibling connector's allocation must reach the offloading scheduler.
+
+    The upstream offloading scheduler records the allocated block IDs before
+    its ``num_external_tokens == 0`` early return, so the re-allocation flush
+    can drop the store jobs that still reference those blocks
+    (vllm-project/vllm#47046). It can only see them when the fan-out hands
+    over the request's real blocks.
+
+    The regression wires the real upstream ``OffloadingConnectorScheduler``
+    as the non-chosen child, which is what ``AscendOffloadingConnector``
+    delegates to, so it fails on the pre-fix fan-out (``set()``) and passes
+    after it (``{7, 8, 12}``).
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    offloading_scheduler._current_batch_allocated_block_ids = set()
+    sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
+
+    chosen = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [chosen, sibling]
+    connector._requests_to_connector = {"req-0": 0}
+    request = SimpleNamespace(request_id="req-0")
+    blocks = KVCacheBlocks(
+        blocks=(
+            [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
+            [KVCacheBlock(block_id=12)],
+        )
+    )
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
+    # The null block (block_id == 0) is filtered out by the upstream scheduler.
+    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
+
+
+@pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
+def test_mooncake_shared_buffers_require_a_push_fence(has_layout, has_fence):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": True}},
+                    {"kv_connector": "MooncakePushConnector"},
+                ]
+            },
+        ),
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+    )
+    layout = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"_layerwise_reuse_layout": object()})
+    )
+    store = SimpleNamespace(set_external_slot_release_waiter=MagicMock(return_value=True))
+    push = SimpleNamespace(
+        is_producer=True,
+        connector_worker=object(),
+        supports_layerwise_buffer_reuse=has_fence,
+        wait_for_layer_reuse=MagicMock(),
+    )
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [store, push]
+    with patch.object(MultiConnector, "__init__", return_value=None):
+        if has_layout and not has_fence:
+            with pytest.raises(ValueError, match="slot-release fence for every PD connector"):
+                connector.__init__(config, KVConnectorRole.WORKER, layout)
+        else:
+            connector.__init__(config, KVConnectorRole.WORKER, layout if has_layout else None)
+    assert store.set_external_slot_release_waiter.called is has_fence
 
 
 def test_layerwise_reuse_completion_is_wired_and_provider_hooks_run_first():
