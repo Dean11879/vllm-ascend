@@ -39,6 +39,17 @@ def test_qsa_union_inputs_meta_reserves_tail_beyond_saturated_topk():
     assert mask.shape == (1, 1, 4104 * 4)
 
 
+def test_qsa_union_inputs_meta_reserves_tail_beyond_saturated_topk():
+    enable_custom_op()
+    compact = torch.empty((8, 515), device="meta", dtype=torch.int32)
+    visible = torch.empty(8, device="meta", dtype=torch.int32)
+    row_map = torch.empty((1, 8), device="meta", dtype=torch.int32)
+    indices, counts, mask = build_qsa_union_inputs_from_compact(compact, visible, row_map)
+    assert indices.shape == (1, 1, 4104)
+    assert counts.shape == (1, 1)
+    assert mask.shape == (1, 1, 4104 * 4)
+
+
 @pytest.mark.parametrize("input_groups", [7, 511])
 def test_qsa_union_inputs_exact_membership(input_groups):
     # Lane bits restart at zero in the second request. Blocks contain four tokens.
