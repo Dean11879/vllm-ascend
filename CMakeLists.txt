@@ -56,12 +56,29 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
+if(SOC_VERSION MATCHES "ascend910_93.*")
+    # Keep different AscendC task types in separate translation units.
+    list(APPEND VLLM_ASCEND_CUSTOM_OP
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/qsa_a3/union.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/qsa_a3/meta.cpp
+    )
+    # The mixed AIC/AIV kernel explicitly fences its L0 banks and vector
+    # dependencies. Keep compiler-inserted synchronization for all other ops.
+    ascendc_library(qsa_a3_attention STATIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/qsa_a3/attention.cpp
+    )
+    ascendc_compile_options(qsa_a3_attention PRIVATE --cce-auto-sync=off)
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
+    if(TARGET qsa_a3_attention)
+        target_link_libraries(vllm_ascend_kernels PRIVATE qsa_a3_attention)
+    endif()
     # Let the LoRA kernels see the 310P platform so the bf16 branch is compiled
     # out consistently in both the host and device passes (310P has no bf16
     # vector support; the Python side already falls back to torch ops).
@@ -114,6 +131,7 @@ set(
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")
+  target_sources(vllm_ascend_C PRIVATE csrc/kernels/qsa_a3/binding.cpp)
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
 endif()

@@ -99,6 +99,7 @@ from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_load
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream
 
+from .a3_union import a3_union_enabled, run_a3_union
 from .attention_dispatch import QSARequestPlan, build_qsa_request_plan, dispatch_qsa_attention
 from .c8_formats import (
     INT8_C8_SCALE_BYTES,
@@ -1152,6 +1153,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         self.sinks = None
         self.sliding_window = (-1, -1)
         self.supports_quant_query_input = False
+        self.a3_union_enabled = a3_union_enabled()
 
     def do_kv_cache_update(
         self,
@@ -1599,7 +1601,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             main_metadata.block_table,
             candidate_slots=_compact_qsa_width(layer) - 3,
         )
-        self._prepare_request_layout(layer, main_metadata, attn_metadata)
+        # The custom prefill path reads original INT8 pages. Unsupported shapes
+        # can still build the stock restore layout lazily in _dispatch_qsa.
+        if not (
+            getattr(getattr(layer, "impl", None), "a3_union_enabled", False)
+            and layer_kv_format(layer) is QSAKVCacheFormat.INT8_C8
+            and not request_plan.decode_spans
+        ):
+            self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
 
     @staticmethod
@@ -2681,6 +2690,22 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
             restore_oscar_output_(self, output)
             return
+        if (
+            getattr(self.impl, "a3_union_enabled", False)
+            and not use_dcp
+            and pcp_context is None
+            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and getattr(main_metadata, "qsa_request_plan", None) is not None
+        ):
+            with attention_transfer_window():
+                handled = run_a3_union(
+                    self, main_metadata, query, write_key, write_value, _compact_qsa_indices(self, num_tokens), output
+                )
+            if handled:
+                logger.info_once("Using A3 AscendC INT8 Union Prefill.")
+                restore_oscar_output_(self, output)
+                maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+                return
         if not can_fuse_main_store:
             cache_update_args = (
                 self,

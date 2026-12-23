@@ -164,6 +164,8 @@ class HardwareCapability(Enum):
     KDA_CHUNKED_VERIFY = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
+    # Arch22 custom QSA producer kernel, compiled only for the 910_93 target.
+    QSA_INT8_UNION_PREFILL = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
@@ -436,6 +438,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
     HardwareCapability.NATIVE_INT8_SPARSE,
+    HardwareCapability.QSA_INT8_UNION_PREFILL,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
     HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,

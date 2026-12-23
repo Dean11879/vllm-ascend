@@ -49,6 +49,8 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Local A/B experiment. 0 (default): stock QSA. 1: A3 INT8 producer Prefill. Not sensitive.
+    "VLLM_ASCEND_ENABLE_OPTIMIZED_UNION_C8": lambda: _bool_env("VLLM_ASCEND_ENABLE_OPTIMIZED_UNION_C8", False),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
